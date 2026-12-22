@@ -415,6 +415,8 @@ cargo clippy --all-targets
 
 [MIT](LICENSE) © 2026 qq1768101247
 
+Author & maintainer: [@qq1768101247](https://github.com/qq1768101247)
+
 Third-party crates keep their own licenses. The iCloud integration uses the public share-link API
 documented at [icloud.mida.vip/docs](https://icloud.mida.vip/docs); the UI is inspired by
 [email.nloop.cc](https://email.nloop.cc/).

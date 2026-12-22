@@ -372,5 +372,7 @@ cargo clippy --all-targets
 
 [MIT](LICENSE) © 2026 qq1768101247
 
+作者与维护者：[@qq1768101247](https://github.com/qq1768101247)
+
 第三方 crate 遵循其各自的开源协议。iCloud 集成使用 [icloud.mida.vip/docs](https://icloud.mida.vip/docs)
 公开文档描述的分享链接接口；界面参考 [email.nloop.cc](https://email.nloop.cc/)。
