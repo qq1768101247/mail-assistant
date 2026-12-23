@@ -78,6 +78,10 @@ enum Effect {
     SelectAccount(String),
     OpenEditor(String),
     OpenTotp,
+    SetView(AppView),
+    ImportTotpFromAccounts,
+    OpenTotpEntryEditor(String),
+    DeleteTotpEntry(String),
     Fetch,
     SetFolderTab(FolderTab),
     FetchOptionsChanged,
@@ -154,11 +158,63 @@ struct TotpWindow {
     dirty: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TotpSort {
+    Name,
+    Created,
+}
+
+/// State of the add / edit dialog for saved 2FA entries.
+struct TotpEntryEditor {
+    id: Option<String>,
+    name: String,
+    account: String,
+    secret: String,
+    note: String,
+    show_secret: bool,
+    confirm_delete: bool,
+    error: Option<String>,
+}
+
+impl TotpEntryEditor {
+    fn new(entry: Option<&TotpEntry>) -> Self {
+        match entry {
+            Some(e) => Self {
+                id: Some(e.id.clone()),
+                name: e.name.clone(),
+                account: e.account.clone(),
+                secret: e.secret.clone(),
+                note: e.note.clone(),
+                show_secret: false,
+                confirm_delete: false,
+                error: None,
+            },
+            None => Self {
+                id: None,
+                name: String::new(),
+                account: String::new(),
+                secret: String::new(),
+                note: String::new(),
+                show_secret: false,
+                confirm_delete: false,
+                error: None,
+            },
+        }
+    }
+}
+
+enum TotpEditorAction {
+    None,
+    Save(TotpEntry),
+    Delete(String),
+}
+
 pub struct MailAssistantApp {
     store: Store,
     palette: Palette,
     applied_theme: Theme,
 
+    view: AppView,
     import_text: String,
     import_notes: Vec<String>,
 
@@ -184,6 +240,9 @@ pub struct MailAssistantApp {
     rx: Receiver<FetchDone>,
 
     editor: Option<Editor>,
+    totp_editor: Option<TotpEntryEditor>,
+    totp_search: String,
+    totp_sort: TotpSort,
     totp_window: Option<TotpWindow>,
     toasts: Vec<Toast>,
 }
@@ -216,6 +275,13 @@ impl MailAssistantApp {
             store,
             palette,
             applied_theme: settings.theme,
+            view: settings.view,
+            editor: None,
+            totp_editor: None,
+            totp_search: String::new(),
+            totp_sort: TotpSort::Name,
+            totp_window: None,
+            toasts: Vec::new(),
             import_text: String::new(),
             import_notes: Vec::new(),
             account_search: String::new(),
@@ -237,9 +303,6 @@ impl MailAssistantApp {
             ),
             tx,
             rx,
-            editor: None,
-            totp_window: None,
-            toasts: Vec::new(),
         };
 
         if let Some(warning) = app.store.load_warning().map(str::to_string) {
@@ -288,11 +351,16 @@ impl MailAssistantApp {
                 }
             }
             if demo_flags.iter().any(|f| f == "2fa") {
-                app.totp_window = Some(TotpWindow {
-                    input: crate::demo::DEMO_TOTP_SECRET.to_string(),
-                    show_secret: false,
-                    dirty: false,
-                });
+                if app.store.totp_entries().is_empty() {
+                    for entry in crate::demo::demo_totp_entries(now_secs(), app.lang()) {
+                        app.store.upsert_totp_entry(entry);
+                    }
+                }
+                app.view = AppView::Totp;
+            }
+            if demo_flags.iter().any(|f| f == "totp_editor") {
+                let entry = app.store.totp_entries().first().cloned();
+                app.totp_editor = Some(TotpEntryEditor::new(entry.as_ref()));
             }
             if demo_flags.iter().any(|f| f == "editor") {
                 if let Some(acc) = app.store.accounts().first() {
@@ -308,24 +376,12 @@ impl MailAssistantApp {
                 }
             }
         }
-        // Optional test/demo hook: open the 2FA tool window on startup.
-        if app.totp_window.is_none()
-            && matches!(
-                std::env::var("MAIL_ASSISTANT_OPEN_2FA").as_deref().map(str::trim),
-                Ok("1") | Ok("true") | Ok("yes")
-            )
-        {
-            let from_account = app.selected_totp_secret();
-            let input = if from_account.is_empty() {
-                app.store.settings().totp_secret.clone()
-            } else {
-                from_account
-            };
-            app.totp_window = Some(TotpWindow {
-                input,
-                show_secret: false,
-                dirty: false,
-            });
+        // Optional test/demo hook: open the 2FA manager on startup.
+        if matches!(
+            std::env::var("MAIL_ASSISTANT_OPEN_2FA").as_deref().map(str::trim),
+            Ok("1") | Ok("true") | Ok("yes")
+        ) {
+            app.view = AppView::Totp;
         }
         app
     }
@@ -803,6 +859,80 @@ impl MailAssistantApp {
                     }
                 }
                 Effect::Fetch => self.start_fetch(ctx),
+                Effect::SetView(view) => {
+                    self.view = view;
+                    self.store.settings_mut().view = view;
+                    self.persist();
+                }
+                Effect::ImportTotpFromAccounts => {
+                    let lang = self.lang();
+                    let now = now_secs();
+                    let mut added = 0usize;
+                    let existing: Vec<String> = self
+                        .store
+                        .totp_entries()
+                        .iter()
+                        .map(|e| e.secret.trim().to_ascii_lowercase())
+                        .collect();
+                    let mut candidates: Vec<(String, String, String)> = Vec::new();
+                    for acc in self.store.accounts() {
+                        let secret = acc.totp_secret.trim();
+                        if !secret.is_empty() && totp::parse_totp(secret).is_ok() {
+                            candidates.push((
+                                acc.provider().label().to_string(),
+                                acc.email.clone(),
+                                secret.to_string(),
+                            ));
+                        }
+                    }
+                    let quick = self.store.settings().totp_secret.trim().to_string();
+                    if !quick.is_empty() && totp::parse_totp(&quick).is_ok() {
+                        candidates.push((
+                            tr(lang, "临时密钥", "Quick secret").to_string(),
+                            String::new(),
+                            quick,
+                        ));
+                    }
+                    for (name, account, secret) in candidates {
+                        if existing.contains(&secret.to_ascii_lowercase()) {
+                            continue;
+                        }
+                        let seed = secret.bytes().fold(now as u64, |h, b| {
+                            h.wrapping_mul(31).wrapping_add(u64::from(b))
+                        }) ^ (added as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                        self.store.upsert_totp_entry(TotpEntry {
+                            id: make_totp_entry_id(seed),
+                            name,
+                            account,
+                            secret,
+                            note: tr(lang, "从邮箱账号导入", "Imported from mailbox account").to_string(),
+                            created_at: now,
+                            updated_at: now,
+                        });
+                        added += 1;
+                    }
+                    if added > 0 {
+                        self.persist();
+                    }
+                    let msg = match lang {
+                        Lang::Zh => format!("已导入 {added} 个 2FA 条目"),
+                        Lang::En => format!("Imported {added} 2FA entries"),
+                    };
+                    self.toast(if added > 0 { ToastKind::Success } else { ToastKind::Info }, msg);
+                }
+                Effect::OpenTotpEntryEditor(id) => {
+                    if let Some(entry) = self.store.totp_entries().iter().find(|e| e.id == id).cloned() {
+                        self.totp_editor = Some(TotpEntryEditor::new(Some(&entry)));
+                    }
+                }
+                Effect::DeleteTotpEntry(id) => {
+                    if let Some(entry) = self.store.totp_entries().iter().find(|e| e.id == id).cloned() {
+                        self.totp_editor = Some(TotpEntryEditor {
+                            confirm_delete: true,
+                            ..TotpEntryEditor::new(Some(&entry))
+                        });
+                    }
+                }
                 Effect::SetFolderTab(tab) => {
                     if self.folder_tab != tab {
                         self.folder_tab = tab;
@@ -845,22 +975,36 @@ impl MailAssistantApp {
                     ui.painter().rect_filled(divider, CornerRadius::same(0), p.border);
                     ui.add_space(6.0);
 
-                    let current = self
-                        .selected_account
-                        .as_ref()
-                        .and_then(|id| self.store.account(id));
-                    let (text, color) = match current {
-                        Some(acc) => (
-                            match lang {
-                                Lang::Zh => format!("当前邮箱：{}", acc.email),
-                                Lang::En => format!("Current mailbox: {}", acc.email),
-                            },
-                            p.text_secondary,
-                        ),
-                        None => (
-                            tr(lang, "当前邮箱：未选择", "Current mailbox: not selected").to_string(),
-                            p.text_muted,
-                        ),
+                    let (text, color) = match self.view {
+                        AppView::Totp => {
+                            let count = self.store.totp_entries().len();
+                            (
+                                match lang {
+                                    Lang::Zh => format!("2FA 管理 · {count} 个条目 · 实时验证码"),
+                                    Lang::En => format!("2FA Vault · {count} entries · live codes"),
+                                },
+                                p.text_secondary,
+                            )
+                        }
+                        AppView::Mail => {
+                            let current = self
+                                .selected_account
+                                .as_ref()
+                                .and_then(|id| self.store.account(id));
+                            match current {
+                                Some(acc) => (
+                                    match lang {
+                                        Lang::Zh => format!("当前邮箱：{}", acc.email),
+                                        Lang::En => format!("Current mailbox: {}", acc.email),
+                                    },
+                                    p.text_secondary,
+                                ),
+                                None => (
+                                    tr(lang, "当前邮箱：未选择", "Current mailbox: not selected").to_string(),
+                                    p.text_muted,
+                                ),
+                            }
+                        }
                     };
                     ui.add(Label::new(RichText::new(text).size(SIZE_BODY).color(color)).truncate());
 
@@ -881,13 +1025,22 @@ impl MailAssistantApp {
                         if widgets::button(ui, &p, lang_label, BtnKind::Secondary).clicked() {
                             effects.push(Effect::ToggleLang);
                         }
-                        let totp_kind = if self.totp_window.is_some() {
+                        let totp_kind = if self.view == AppView::Totp {
                             BtnKind::AccentSoft
                         } else {
                             BtnKind::Secondary
                         };
-                        if widgets::button(ui, &p, "🔐 2FA", totp_kind).clicked() {
-                            effects.push(Effect::OpenTotp);
+                        if widgets::button(ui, &p, tr(lang, "🔐 2FA 管理", "🔐 2FA Vault"), totp_kind).clicked()
+                        {
+                            effects.push(Effect::SetView(AppView::Totp));
+                        }
+                        let mail_kind = if self.view == AppView::Mail {
+                            BtnKind::AccentSoft
+                        } else {
+                            BtnKind::Secondary
+                        };
+                        if widgets::button(ui, &p, tr(lang, "📧 邮箱", "📧 Mail"), mail_kind).clicked() {
+                            effects.push(Effect::SetView(AppView::Mail));
                         }
                     });
                 });
@@ -2105,6 +2258,417 @@ impl MailAssistantApp {
 
     // ------------------------------------------------------------- 2FA window
 
+    // --------------------------------------------------------- 2FA manager page
+
+    fn ui_totp_manager(&mut self, ui: &mut Ui, effects: &mut Vec<Effect>) {
+        let p = self.palette;
+        let lang = self.lang();
+        let entries = self.store.totp_entries().to_vec();
+        let now = now_secs();
+
+        CentralPanel::default()
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin::same(16)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, "🔐 2FA 管理", "🔐 2FA Vault"))
+                            .size(SIZE_TITLE)
+                            .color(p.text),
+                    );
+                    ui.add_space(8.0);
+                    let subtitle = match lang {
+                        Lang::Zh => format!("{} 个条目 · 实时动态验证码", entries.len()),
+                        Lang::En => format!("{} entries · live codes", entries.len()),
+                    };
+                    ui.label(RichText::new(subtitle).size(SIZE_SMALL).color(p.text_muted));
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if widgets::button(ui, &p, tr(lang, "＋ 添加 2FA", "＋ Add 2FA"), BtnKind::Primary)
+                            .clicked()
+                        {
+                            self.totp_editor = Some(TotpEntryEditor::new(None));
+                        }
+                        if widgets::button(ui, &p, tr(lang, "临时验证码", "Quick code"), BtnKind::Secondary)
+                            .clicked()
+                        {
+                            effects.push(Effect::OpenTotp);
+                        }
+                        if widgets::button(ui, &p, tr(lang, "从邮箱导入", "From mailboxes"), BtnKind::Secondary)
+                            .clicked()
+                        {
+                            effects.push(Effect::ImportTotpFromAccounts);
+                        }
+                        let sort_label = match self.totp_sort {
+                            TotpSort::Name => tr(lang, "按名称", "Sort: name"),
+                            TotpSort::Created => tr(lang, "按添加时间", "Sort: recent"),
+                        };
+                        if widgets::button_small(ui, &p, sort_label, BtnKind::Ghost).clicked() {
+                            self.totp_sort = match self.totp_sort {
+                                TotpSort::Name => TotpSort::Created,
+                                TotpSort::Created => TotpSort::Name,
+                            };
+                        }
+                        let search = TextEdit::singleline(&mut self.totp_search)
+                            .hint_text(
+                                RichText::new(tr(
+                                    lang,
+                                    "搜索名称 / 账号 / 备注…",
+                                    "Search name / account / note…",
+                                ))
+                                .size(SIZE_SMALL)
+                                .color(p.text_muted),
+                            )
+                            .desired_width(220.0)
+                            .text_color(p.text)
+                            .frame(
+                                Frame::new()
+                                    .fill(p.card)
+                                    .stroke(Stroke::new(1.0, p.border))
+                                    .corner_radius(CornerRadius::same(9))
+                                    .inner_margin(Margin::symmetric(9, 5)),
+                            );
+                        ui.add(search);
+                    });
+                });
+                ui.add_space(12.0);
+
+                let query = self.totp_search.trim().to_ascii_lowercase();
+                let mut visible: Vec<&TotpEntry> = entries
+                    .iter()
+                    .filter(|e| {
+                        query.is_empty()
+                            || e.name.to_ascii_lowercase().contains(&query)
+                            || e.account.to_ascii_lowercase().contains(&query)
+                            || e.note.to_ascii_lowercase().contains(&query)
+                    })
+                    .collect();
+                match self.totp_sort {
+                    TotpSort::Name => visible.sort_by(|a, b| {
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase())
+                    }),
+                    TotpSort::Created => visible.sort_by(|a, b| b.created_at.cmp(&a.created_at)),
+                }
+
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if visible.is_empty() {
+                            let height = ui.available_height().max(280.0) - 20.0;
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), height),
+                                Layout::top_down(Align::Center),
+                                |ui| {
+                                    ui.add_space(40.0);
+                                    paint_key_icon(ui, &p, 46.0);
+                                    ui.add_space(10.0);
+                                    let (title, hint) = if entries.is_empty() {
+                                        (
+                                            tr(lang, "还没有 2FA 条目", "No 2FA entries yet"),
+                                            tr(
+                                                lang,
+                                                "添加 Base32 密钥或 otpauth:// 链接，实时生成验证码",
+                                                "Add a Base32 secret or otpauth:// URI to see live codes",
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            tr(lang, "没有匹配的条目", "No matching entries"),
+                                            tr(lang, "试试其他搜索关键词", "Try a different search term"),
+                                        )
+                                    };
+                                    ui.label(RichText::new(title).size(SIZE_HEADING).color(p.text));
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(hint).size(SIZE_SMALL).color(p.text_muted),
+                                    );
+                                    if entries.is_empty() {
+                                        ui.add_space(10.0);
+                                        if widgets::button(
+                                            ui,
+                                            &p,
+                                            tr(lang, "＋ 添加第一个 2FA", "＋ Add your first 2FA"),
+                                            BtnKind::Primary,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.totp_editor = Some(TotpEntryEditor::new(None));
+                                        }
+                                    }
+                                },
+                            );
+                            return;
+                        }
+                        let width = ui.available_width();
+                        let cols = ((width / 350.0).floor() as usize).clamp(1, 3);
+                        ui.columns(cols, |columns| {
+                            for (i, entry) in visible.iter().enumerate() {
+                                let col = &mut columns[i % cols];
+                                col.vertical(|col| {
+                                    paint_totp_entry_card(col, &p, lang, entry, now, effects);
+                                    col.add_space(12.0);
+                                });
+                            }
+                        });
+                    });
+            });
+    }
+
+    /// Add / edit dialog for a saved 2FA entry.
+    fn ui_totp_editor(&mut self, ctx: &Context) {
+        let Some(mut ed) = self.totp_editor.take() else {
+            return;
+        };
+        let p = self.palette;
+        let lang = self.lang();
+        let is_edit = ed.id.is_some();
+        let mut open = true;
+        let mut close_requested = false;
+        let mut action = TotpEditorAction::None;
+        let mut copy: Option<(String, String)> = None;
+        let mut secret_changed = false;
+
+        let title = if is_edit {
+            tr(lang, "✎ 编辑 2FA 条目", "✎ Edit 2FA entry")
+        } else {
+            tr(lang, "＋ 添加 2FA 条目", "＋ Add 2FA entry")
+        };
+        egui::Window::new(RichText::new(title).size(SIZE_BODY).color(p.text))
+            .id(egui::Id::new("totp_entry_editor"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(500.0)
+            .frame(
+                Frame::new()
+                    .fill(p.card)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(Margin::same(18))
+                    .shadow(Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 0,
+                        color: p.shadow,
+                    }),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                let field_frame = || {
+                    Frame::new()
+                        .fill(p.inset)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(9, 6))
+                };
+
+                ui.label(RichText::new(tr(lang, "名称 / 服务", "Name / issuer")).size(SIZE_SMALL).color(p.text_secondary));
+                let name_edit = TextEdit::singleline(&mut ed.name)
+                    .hint_text(tr(lang, "例如：GitHub、Google", "e.g. GitHub, Google"))
+                    .desired_width(ui.available_width())
+                    .text_color(p.text)
+                    .frame(field_frame());
+                if ui.add(name_edit).changed() {
+                    ed.error = None;
+                }
+                ui.add_space(8.0);
+
+                ui.label(RichText::new(tr(lang, "账号（可选）", "Account (optional)")).size(SIZE_SMALL).color(p.text_secondary));
+                let account_edit = TextEdit::singleline(&mut ed.account)
+                    .hint_text(tr(lang, "例如：alice@example.com", "e.g. alice@example.com"))
+                    .desired_width(ui.available_width())
+                    .text_color(p.text)
+                    .frame(field_frame());
+                if ui.add(account_edit).changed() {
+                    ed.error = None;
+                }
+                ui.add_space(8.0);
+
+                ui.label(RichText::new(tr(lang, "2FA 密钥 / otpauth 链接", "2FA secret / otpauth URI")).size(SIZE_SMALL).color(p.text_secondary));
+                ui.horizontal(|ui| {
+                    let edit_w = (ui.available_width() - 136.0).max(160.0);
+                    let secret_edit = TextEdit::singleline(&mut ed.secret)
+                        .hint_text(RichText::new("JBSWY3DPEHPK3PXP / otpauth://totp/…")
+                            .size(13.0)
+                            .color(p.text_muted))
+                        .desired_width(edit_w)
+                        .font(theme::font_mono(13.0))
+                        .text_color(p.text)
+                        .frame(field_frame())
+                        .password(!ed.show_secret);
+                    if ui.add(secret_edit).changed() {
+                        secret_changed = true;
+                        ed.error = None;
+                    }
+                    let toggle = if ed.show_secret {
+                        tr(lang, "隐藏", "Hide")
+                    } else {
+                        tr(lang, "显示", "Show")
+                    };
+                    if widgets::button_small(ui, &p, toggle, BtnKind::Secondary).clicked() {
+                        ed.show_secret = !ed.show_secret;
+                    }
+                    if widgets::button_small(ui, &p, tr(lang, "复制", "Copy"), BtnKind::Secondary).clicked() {
+                        copy = Some((
+                            ed.secret.trim().to_string(),
+                            tr(lang, "已复制 2FA 密钥", "2FA secret copied").to_string(),
+                        ));
+                    }
+                });
+                if secret_changed {
+                    if let Ok(config) = totp::parse_totp(&ed.secret) {
+                        if ed.name.trim().is_empty() && !config.issuer.is_empty() {
+                            ed.name = config.issuer.clone();
+                        }
+                        if ed.account.trim().is_empty() && !config.account.is_empty() {
+                            ed.account = config.account.clone();
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+
+                match totp::parse_totp(&ed.secret) {
+                    Ok(config) => {
+                        let current = totp::code_at_time(&config, totp::now_unix());
+                        if paint_totp_card(ui, &p, lang, &current, &config) {
+                            copy = Some((
+                                current.code.clone(),
+                                tr(lang, "已复制 2FA 验证码", "2FA code copied").to_string(),
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        let empty = ed.secret.trim().is_empty();
+                        let (bg, fg) = if empty {
+                            (p.inset, p.text_muted)
+                        } else {
+                            (p.warn_soft, p.warn_text)
+                        };
+                        Frame::new()
+                            .fill(bg)
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(totp_error_label(lang, err))
+                                            .size(SIZE_SMALL)
+                                            .color(fg),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
+                }
+                ui.add_space(8.0);
+
+                ui.label(RichText::new(tr(lang, "备注", "Note")).size(SIZE_SMALL).color(p.text_secondary));
+                let note_edit = TextEdit::multiline(&mut ed.note)
+                    .hint_text(tr(lang, "可选的备注说明…", "Optional note…"))
+                    .desired_width(ui.available_width())
+                    .desired_rows(2)
+                    .text_color(p.text)
+                    .frame(field_frame());
+                ui.add(note_edit);
+
+                if let Some(error) = &ed.error {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger_text));
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if widgets::button(ui, &p, tr(lang, "保存", "Save"), BtnKind::Primary).clicked() {
+                        let name = ed.name.trim().to_string();
+                        let secret = ed.secret.trim().to_string();
+                        if name.is_empty() {
+                            ed.error = Some(tr(lang, "请填写名称 / 服务", "Enter a name / issuer").to_string());
+                        } else {
+                            match totp::parse_totp(&secret) {
+                                Ok(_) => {
+                                    let now = now_secs();
+                                    let created_at = self
+                                        .store
+                                        .totp_entries()
+                                        .iter()
+                                        .find(|e| Some(e.id.as_str()) == ed.id.as_deref())
+                                        .map(|e| e.created_at)
+                                        .unwrap_or(now);
+                                    let seed = secret.bytes().fold(now as u64, |h, b| {
+                                        h.wrapping_mul(31).wrapping_add(u64::from(b))
+                                    }) ^ (created_at as u64);
+                                    let id = ed
+                                        .id
+                                        .clone()
+                                        .unwrap_or_else(|| make_totp_entry_id(seed));
+                                    action = TotpEditorAction::Save(TotpEntry {
+                                        id,
+                                        name,
+                                        account: ed.account.trim().to_string(),
+                                        secret,
+                                        note: ed.note.trim().to_string(),
+                                        created_at,
+                                        updated_at: now,
+                                    });
+                                }
+                                Err(err) => {
+                                    ed.error = Some(totp_error_label(lang, err).to_string());
+                                }
+                            }
+                        }
+                    }
+                    if is_edit {
+                        if ed.confirm_delete {
+                            if widgets::button(ui, &p, tr(lang, "确认删除", "Confirm delete"), BtnKind::Danger)
+                                .clicked()
+                            {
+                                if let Some(id) = ed.id.clone() {
+                                    action = TotpEditorAction::Delete(id);
+                                }
+                            }
+                        } else if widgets::button(ui, &p, tr(lang, "删除", "Delete"), BtnKind::DangerSoft)
+                            .clicked()
+                        {
+                            ed.confirm_delete = true;
+                        }
+                    }
+                    if widgets::button(ui, &p, tr(lang, "取消", "Cancel"), BtnKind::Secondary).clicked() {
+                        close_requested = true;
+                    }
+                });
+            });
+
+        if let Some((text, toast)) = copy {
+            ctx.copy_text(text);
+            self.toast(ToastKind::Success, toast);
+        }
+        if close_requested {
+            open = false;
+        }
+        match action {
+            TotpEditorAction::Save(entry) => {
+                self.store.upsert_totp_entry(entry);
+                self.persist();
+                self.toast(ToastKind::Success, tr(lang, "已保存 2FA 条目", "2FA entry saved"));
+                open = false;
+            }
+            TotpEditorAction::Delete(id) => {
+                self.store.remove_totp_entry(&id);
+                self.persist();
+                self.toast(ToastKind::Success, tr(lang, "已删除 2FA 条目", "2FA entry deleted"));
+                open = false;
+            }
+            TotpEditorAction::None => {}
+        }
+        if open {
+            self.totp_editor = Some(ed);
+        }
+    }
+
     fn ui_totp_window(&mut self, ctx: &Context) {
         let Some(mut window) = self.totp_window.take() else {
             return;
@@ -2490,14 +3054,23 @@ impl eframe::App for MailAssistantApp {
 
         let mut effects: Vec<Effect> = Vec::new();
         self.ui_top_bar(ui, &mut effects);
-        self.ui_group_panel(ui, &mut effects);
-        self.ui_account_panel(ui, &mut effects);
-        self.ui_content(ui, &mut effects);
+        match self.view {
+            AppView::Mail => {
+                self.ui_group_panel(ui, &mut effects);
+                self.ui_account_panel(ui, &mut effects);
+                self.ui_content(ui, &mut effects);
+            }
+            AppView::Totp => self.ui_totp_manager(ui, &mut effects),
+        }
         self.apply_effects(&ctx, effects);
         self.ui_editor(&ctx);
+        self.ui_totp_editor(&ctx);
         self.ui_totp_window(&ctx);
         self.ui_toasts(&ctx);
-        if self.totp_window.is_some() || !self.selected_totp_secret().is_empty() {
+        if self.totp_window.is_some()
+            || self.view == AppView::Totp
+            || !self.selected_totp_secret().is_empty()
+        {
             // Keep the 2FA countdown and code fresh.
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -2829,6 +3402,263 @@ fn paint_mail_item(
         }
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn entry_avatar_color(name: &str) -> Color32 {
+    const COLORS: [Color32; 8] = [
+        Color32::from_rgb(37, 99, 235),
+        Color32::from_rgb(16, 185, 129),
+        Color32::from_rgb(217, 119, 6),
+        Color32::from_rgb(139, 92, 246),
+        Color32::from_rgb(219, 39, 119),
+        Color32::from_rgb(8, 145, 178),
+        Color32::from_rgb(234, 88, 12),
+        Color32::from_rgb(100, 116, 139),
+    ];
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.trim().to_ascii_lowercase().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    COLORS[(hash as usize) % COLORS.len()]
+}
+
+fn paint_key_icon(ui: &mut Ui, p: &Palette, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(size, size), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(12), p.accent_soft);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "🔐",
+        theme::font(size * 0.5),
+        p.accent,
+    );
+}
+
+/// Draw a circular arc with short line segments (angles in radians, 0 = right, clockwise).
+fn paint_arc(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    start: f32,
+    end: f32,
+    stroke: Stroke,
+) {
+    const STEPS: usize = 40;
+    let mut prev = egui::pos2(
+        center.x + radius * start.cos(),
+        center.y + radius * start.sin(),
+    );
+    for i in 1..=STEPS {
+        let angle = start + (end - start) * (i as f32 / STEPS as f32);
+        let next = egui::pos2(
+            center.x + radius * angle.cos(),
+            center.y + radius * angle.sin(),
+        );
+        painter.line_segment([prev, next], stroke);
+        prev = next;
+    }
+}
+
+/// Ente Auth style card: avatar with countdown ring, live code, copy, progress bar and note.
+fn paint_totp_entry_card(
+    ui: &mut Ui,
+    p: &Palette,
+    lang: Lang,
+    entry: &TotpEntry,
+    now: i64,
+    effects: &mut Vec<Effect>,
+) {
+    let mut edit_clicked = false;
+    let mut delete_clicked = false;
+    let mut copy_code: Option<String> = None;
+    let parsed = totp::parse_totp(&entry.secret);
+    let current_code = parsed
+        .as_ref()
+        .ok()
+        .map(|config| totp::code_at_time(config, now.max(0) as u64));
+
+    Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(14, 12))
+        .shadow(Shadow {
+            offset: [0, 3],
+            blur: 10,
+            spread: 0,
+            color: p.shadow,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (avatar_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(36.0, 36.0), Sense::hover());
+                let center = avatar_rect.center();
+                let bg = entry_avatar_color(&entry.name);
+                ui.painter().circle_filled(center, 15.0, bg);
+                let initial = entry
+                    .name
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_ascii_uppercase();
+                ui.painter().text(
+                    center,
+                    Align2::CENTER_CENTER,
+                    initial.to_string(),
+                    theme::font(14.0),
+                    Color32::WHITE,
+                );
+                if let Some(code) = &current_code {
+                    let remaining_fraction = (1.0 - code.elapsed_fraction).clamp(0.0, 1.0);
+                    let arc_color = if code.remaining <= 5 { p.danger } else { bg };
+                    ui.painter()
+                        .circle_stroke(center, 20.0, Stroke::new(2.5, p.border));
+                    let start = -std::f32::consts::FRAC_PI_2;
+                    paint_arc(
+                        ui.painter(),
+                        center,
+                        20.0,
+                        start,
+                        start + std::f32::consts::TAU * remaining_fraction,
+                        Stroke::new(2.5, arc_color),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(&entry.name)
+                                .size(SIZE_BODY)
+                                .strong()
+                                .color(p.text),
+                        )
+                        .truncate(),
+                    );
+                    if !entry.account.is_empty() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(&entry.account)
+                                    .size(SIZE_TINY)
+                                    .color(p.text_muted),
+                            )
+                            .truncate(),
+                        );
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if widgets::button_small(ui, p, tr(lang, "编辑", "Edit"), BtnKind::Ghost).clicked() {
+                        edit_clicked = true;
+                    }
+                    if widgets::button_small(ui, p, tr(lang, "删除", "Delete"), BtnKind::Ghost).clicked() {
+                        delete_clicked = true;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            match (current_code, parsed) {
+                (Some(current), Ok(config)) => {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(totp::format_code(&current.code))
+                                .size(26.0)
+                                .monospace()
+                                .color(p.accent),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::button_small(ui, p, tr(lang, "复制", "Copy"), BtnKind::AccentSoft)
+                                .clicked()
+                            {
+                                copy_code = Some(current.code.clone());
+                            }
+                            let countdown = match lang {
+                                Lang::Zh => format!("剩余 {} 秒", current.remaining),
+                                Lang::En => format!("{}s left", current.remaining),
+                            };
+                            ui.label(
+                                RichText::new(countdown).size(SIZE_TINY).color(
+                                    if current.remaining <= 5 {
+                                        p.danger
+                                    } else {
+                                        p.text_muted
+                                    },
+                                ),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
+                    let radius = CornerRadius::same(2);
+                    ui.painter().rect_filled(rect, radius, p.border);
+                    let w = rect.width() * (1.0 - current.elapsed_fraction).clamp(0.0, 1.0);
+                    if w > 0.5 {
+                        let fill = Rect::from_min_size(rect.min, Vec2::new(w, rect.height()));
+                        ui.painter().rect_filled(
+                            fill,
+                            radius,
+                            if current.remaining <= 5 { p.danger } else { p.accent },
+                        );
+                    }
+                    ui.add_space(6.0);
+                    let meta = match lang {
+                        Lang::Zh => format!(
+                            "{} · {} 位 · {} 秒",
+                            config.algorithm.label(),
+                            config.digits,
+                            config.period
+                        ),
+                        Lang::En => format!(
+                            "{} · {} digits · {}s",
+                            config.algorithm.label(),
+                            config.digits,
+                            config.period
+                        ),
+                    };
+                    ui.label(RichText::new(meta).size(SIZE_TINY).color(p.text_muted));
+                }
+                (_, Err(err)) => {
+                    Frame::new()
+                        .fill(p.warn_soft)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                Label::new(
+                                    RichText::new(totp_error_label(lang, err))
+                                        .size(SIZE_TINY)
+                                        .color(p.warn_text),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+                (None, Ok(_)) => {}
+            }
+            if !entry.note.trim().is_empty() {
+                ui.add_space(4.0);
+                ui.add(
+                    Label::new(RichText::new(&entry.note).size(SIZE_TINY).color(p.text_secondary))
+                        .wrap(),
+                );
+            }
+        });
+    if edit_clicked {
+        effects.push(Effect::OpenTotpEntryEditor(entry.id.clone()));
+    }
+    if delete_clicked {
+        effects.push(Effect::DeleteTotpEntry(entry.id.clone()));
+    }
+    if let Some(code) = copy_code {
+        effects.push(Effect::Copy {
+            text: code,
+            toast: tr(lang, "已复制 2FA 验证码", "2FA code copied").to_string(),
+        });
+    }
 }
 
 /// Compact 2FA card: label, live code, countdown and a progress bar.

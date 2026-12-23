@@ -11,10 +11,61 @@
 use chrono::{Duration, Utc};
 
 use crate::code::extract_verification_code;
-use crate::models::{make_account_id, Account, Mail, MailFolder, Service};
+use crate::models::{make_account_id, make_totp_entry_id, Account, Lang, Mail, MailFolder, Service, TotpEntry};
 
 /// 2FA test secret used by the demo data and the 2FA demo flag.
 pub const DEMO_TOTP_SECRET: &str = "JBSWY3DPEHPK3PXP";
+
+/// Example 2FA entries for previewing the Ente Auth style manager page.
+/// All secrets are public RFC/example values, never real credentials.
+pub fn demo_totp_entries(now: i64, lang: Lang) -> Vec<TotpEntry> {
+    let examples = [
+        (
+            "GitHub",
+            "alice@example.com",
+            "otpauth://totp/GitHub:alice%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&digits=6&period=30&algorithm=SHA1",
+            "GitHub 登录两步验证 · 6 位 / 30 秒",
+            "GitHub sign-in 2FA · 6 digits / 30s",
+        ),
+        (
+            "Google",
+            "alice@gmail.com",
+            "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+            "Google 账号示例（RFC 6238 测试密钥）",
+            "Google account example (RFC 6238 test secret)",
+        ),
+        (
+            "Cloudflare",
+            "ops@example.com",
+            "otpauth://totp/Cloudflare:ops%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Cloudflare&digits=6&period=30&algorithm=SHA256",
+            "SHA256 · 6 位 / 30 秒",
+            "SHA256 · 6 digits / 30s",
+        ),
+        (
+            "示例服务",
+            "demo",
+            "JBSWY3DPEHPK3PXP",
+            "Base32 密钥示例，点击验证码即可复制",
+            "Example Base32 secret; click Copy for the code",
+        ),
+    ];
+    examples
+        .iter()
+        .enumerate()
+        .map(|(i, (name, account, secret, note_zh, note_en))| TotpEntry {
+            id: make_totp_entry_id(now as u64 + i as u64),
+            name: (*name).to_string(),
+            account: (*account).to_string(),
+            secret: (*secret).to_string(),
+            note: match lang {
+                Lang::Zh => (*note_zh).to_string(),
+                Lang::En => (*note_en).to_string(),
+            },
+            created_at: now - (examples.len() - i) as i64 * 60,
+            updated_at: now - (examples.len() - i) as i64 * 60,
+        })
+        .collect()
+}
 
 pub fn demo_accounts(now: i64) -> Vec<Account> {
     let seed = [

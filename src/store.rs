@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{make_account_id, Account, Group, Lang, Service, SortMode, Theme};
+use crate::models::{make_account_id, Account, AppView, Group, Lang, Service, SortMode, Theme, TotpEntry};
 use crate::parser::ParsedAccount;
 
 pub const STORE_VERSION: u32 = 1;
@@ -23,6 +23,8 @@ pub struct Settings {
     pub selected_account: Option<String>,
     /// Last input of the 2FA tool window (Base32 secret or `otpauth://` URI).
     pub totp_secret: String,
+    /// Currently active page (mailbox view or 2FA manager).
+    pub view: AppView,
 }
 
 impl Default for Settings {
@@ -34,6 +36,7 @@ impl Default for Settings {
             group: Group::All,
             selected_account: None,
             totp_secret: String::new(),
+            view: AppView::Mail,
         }
     }
 }
@@ -44,6 +47,8 @@ struct StoreData {
     version: u32,
     accounts: Vec<Account>,
     settings: Settings,
+    /// Saved 2FA authenticator entries (Ente Auth style manager).
+    totp_entries: Vec<TotpEntry>,
 }
 
 impl Default for StoreData {
@@ -52,6 +57,7 @@ impl Default for StoreData {
             version: STORE_VERSION,
             accounts: Vec::new(),
             settings: Settings::default(),
+            totp_entries: Vec::new(),
         }
     }
 }
@@ -150,6 +156,29 @@ impl Store {
 
     pub fn settings_mut(&mut self) -> &mut Settings {
         &mut self.data.settings
+    }
+
+    pub fn totp_entries(&self) -> &[TotpEntry] {
+        &self.data.totp_entries
+    }
+
+    pub fn totp_entries_mut(&mut self) -> &mut Vec<TotpEntry> {
+        &mut self.data.totp_entries
+    }
+
+    /// Insert a new 2FA entry or replace the one with the same id.
+    pub fn upsert_totp_entry(&mut self, entry: TotpEntry) {
+        if let Some(existing) = self.data.totp_entries.iter_mut().find(|e| e.id == entry.id) {
+            *existing = entry;
+        } else {
+            self.data.totp_entries.push(entry);
+        }
+    }
+
+    pub fn remove_totp_entry(&mut self, id: &str) -> bool {
+        let before = self.data.totp_entries.len();
+        self.data.totp_entries.retain(|e| e.id != id);
+        self.data.totp_entries.len() != before
     }
 
     pub fn account(&self, id: &str) -> Option<&Account> {
@@ -519,6 +548,52 @@ mod tests {
         assert_eq!(acc.service, Service::Microsoft);
         assert!(acc.icloud_url.is_empty());
         assert_eq!(acc.refresh_token, "rt");
+        assert!(store.totp_entries().is_empty());
+        assert_eq!(store.settings().view, AppView::Mail);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn totp_entries_persist_and_support_update_and_delete() {
+        use crate::models::{make_totp_entry_id, TotpEntry};
+
+        let path = temp_store_path();
+        let mut store = Store::open(path.clone());
+        let id = make_totp_entry_id(42);
+        store.upsert_totp_entry(TotpEntry {
+            id: id.clone(),
+            name: "GitHub".into(),
+            account: "alice@example.com".into(),
+            secret: "JBSWY3DPEHPK3PXP".into(),
+            note: "登录验证码".into(),
+            created_at: 100,
+            updated_at: 100,
+        });
+        store.settings_mut().view = AppView::Totp;
+        store.save().unwrap();
+
+        let mut reloaded = Store::open(path.clone());
+        assert_eq!(reloaded.totp_entries().len(), 1);
+        assert_eq!(reloaded.totp_entries()[0].name, "GitHub");
+        assert_eq!(reloaded.totp_entries()[0].note, "登录验证码");
+        assert_eq!(reloaded.settings().view, AppView::Totp);
+
+        reloaded.upsert_totp_entry(TotpEntry {
+            id: id.clone(),
+            name: "GitHub".into(),
+            account: "alice@example.com".into(),
+            secret: "JBSWY3DPEHPK3PXP".into(),
+            note: "已更新备注".into(),
+            created_at: 100,
+            updated_at: 200,
+        });
+        assert_eq!(reloaded.totp_entries().len(), 1);
+        assert_eq!(reloaded.totp_entries()[0].note, "已更新备注");
+        assert_eq!(reloaded.totp_entries()[0].updated_at, 200);
+
+        assert!(reloaded.remove_totp_entry(&id));
+        assert!(!reloaded.remove_totp_entry(&id));
+        assert!(reloaded.totp_entries().is_empty());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

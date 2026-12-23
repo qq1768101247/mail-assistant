@@ -120,6 +120,9 @@ persistence and three built-in account types:
 
 ### Interface
 
+- **Two main pages** switched from the top bar: **📧 Mail** (mailbox management) and
+  **🔐 2FA Vault** (Ente Auth style authenticator manager, see below). The active page is remembered
+  across restarts.
 - Simplified Chinese / English toggle; light / dark theme.
 - Automatically loads a system CJK font (Microsoft YaHei on Windows, PingFang on macOS, Noto /
   WenQuanYi on Linux); emoji are rendered with egui's bundled emoji fonts.
@@ -131,6 +134,8 @@ persistence and three built-in account types:
 | Light theme — mail list, 2FA card and mail detail | Dark theme — account details with 2FA secret |
 | --- | --- |
 | ![Light theme](docs/screenshot-light.png) | ![Dark theme](docs/screenshot-dark.png) |
+| **2FA Vault — light theme** | **2FA Vault — dark theme (English)** |
+| ![2FA Vault light](docs/screenshot-2fa.png) | ![2FA Vault dark](docs/screenshot-2fa-dark.png) |
 
 ## Getting started
 
@@ -279,13 +284,25 @@ API documentation: <https://icloud.mida.vip/docs> (public shared inbox `GET /api
   - Raw Base32 (case-insensitive; spaces, `-` and `=` padding are ignored), e.g. `JBSWY3DPEHPK3PXP`.
   - `otpauth://totp/Issuer:account?secret=…&issuer=…&digits=6&period=30&algorithm=SHA1`
     (`hotp://` is rejected with a clear message).
+- **2FA Vault manager page (Ente Auth style)** — click **🔐 2FA Vault** in the top bar:
+  - Add, edit and delete an unlimited number of 2FA entries. Each entry has a **name / issuer**,
+    optional **account** label, **secret** (Base32 or `otpauth://` URI) and free-form **note**.
+    When an `otpauth://` URI is entered, the issuer / account / algorithm / digits / period are
+    parsed automatically and the name & account fields are pre-filled when empty.
+  - All saved entries display their **live codes simultaneously** in a responsive card grid, with a
+    circular countdown ring around the avatar, a progress bar, remaining seconds (red in the last
+    5 seconds), algorithm / digits / period metadata, notes and one-click **Copy** (plain digits).
+    Cards with invalid secrets show the validation error instead of a code.
+  - Search by name / account / note, sort by name or creation time, and **From mailboxes** to import
+    secrets already attached to mailbox accounts or the quick-code tool.
+  - Entries are persisted in `store.json` (`totp_entries`), so they survive restarts. Old store files
+    without this field load normally.
 - **Per account** — fill in **2FA secret** in the account details window and save. The mail list
   then shows a live 2FA card for that account (code, remaining seconds, progress bar, one-click
   copy; red during the last 5 seconds). The account context menu also offers **Copy 2FA code**.
-- **Standalone 2FA window** — click **🔐 2FA** in the top bar. Type any Base32 secret or
-  `otpauth://` URI to see the live code, countdown, algorithm / digits / period / issuer / account
-  details, with Show / Hide and Copy buttons. **Use current account's 2FA secret** fills in the
-  selected account's secret. The last input is remembered in local settings.
+- **Quick code tool** — click **临时验证码 / Quick code** inside the 2FA Vault page. Type any Base32
+  secret or `otpauth://` URI to see the live code, countdown, algorithm / digits / period / issuer /
+  account details, with Show / Hide and Copy buttons. The last input is remembered in local settings.
 - Codes refresh automatically every period (the UI repaints the countdown every 250 ms); copying
   copies the plain digits only.
 - Example (example secret `JBSWY3DPEHPK3PXP`, SHA1 / 6 digits / 30 s):
@@ -306,9 +323,9 @@ API documentation: <https://icloud.mida.vip/docs> (public shared inbox `GET /api
 | Variable | Description |
 | --- | --- |
 | `MAIL_ASSISTANT_DATA_DIR` | Data directory for `store.json` (default `%APPDATA%\MailAssistant` on Windows) |
-| `MAIL_ASSISTANT_DEMO` | Demo mode: comma-separated flags such as `1`, `editor`, `icloud`, `2fa`, `dark`, `en`. Demo accounts are only seeded into an empty store — point `MAIL_ASSISTANT_DATA_DIR` at a temporary folder |
+| `MAIL_ASSISTANT_DEMO` | Demo mode: comma-separated flags such as `1`, `editor`, `icloud`, `2fa`, `totp_editor`, `dark`, `en`. `2fa` seeds example 2FA entries and opens the 2FA Vault; `totp_editor` opens the add/edit dialog. Demo accounts are only seeded into an empty store — point `MAIL_ASSISTANT_DATA_DIR` at a temporary folder |
 | `MAIL_ASSISTANT_AUTO_FETCH` | Set to `1` to fetch the selected account automatically on startup (demo / testing) |
-| `MAIL_ASSISTANT_OPEN_2FA` | Set to `1` to open the 2FA window on startup (demo / testing) |
+| `MAIL_ASSISTANT_OPEN_2FA` | Set to `1` to open the 2FA Vault page on startup (demo / testing) |
 | `MAIL_ASSISTANT_TOKEN_URL` | Override the Microsoft token endpoint (default `https://login.microsoftonline.com/common/oauth2/v2.0/token`) |
 | `MAIL_ASSISTANT_GRAPH_BASE` | Override the Graph base URL (default `https://graph.microsoft.com/v1.0`) |
 | `MAIL_ASSISTANT_OUTLOOK_BASE` | Override the Outlook REST base URL (default `https://outlook.office.com`) |
@@ -340,7 +357,7 @@ examples/
 tests/
   mock_api.rs     End-to-end API tests against a local mock HTTP server
 docs/
-  screenshot-light.png, screenshot-dark.png
+  screenshot-light.png, screenshot-dark.png, screenshot-2fa.png, screenshot-2fa-dark.png
 ```
 
 ## Testing
@@ -359,7 +376,7 @@ cargo clippy --all-targets
   scope fallback, `refresh_token` rotation, Graph / Outlook REST fetching, sorting / limits, error
   classification and iCloud `/api/messages` fetching (sorting, limits, notices, 401 / 400 / parse
   errors). No real account or network access is needed.
-- Current status: **76 unit tests + 18 integration tests pass**, `cargo clippy --all-targets`
+- Current status: **77 unit tests + 18 integration tests pass**, `cargo clippy --all-targets`
   reports no warnings.
 
 ## Data & security

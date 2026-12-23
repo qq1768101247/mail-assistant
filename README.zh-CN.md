@@ -107,6 +107,7 @@
 
 ### 界面
 
+- **两个主页面**（顶部栏切换）：**📧 邮箱**（邮箱与邮件管理）和 **🔐 2FA 管理**（类似 Ente Auth 的 2FA 管理器，见下文）；当前页面会在重启后保留。
 - 简体中文 / English 一键切换；浅色 / 深色主题。
 - 自动加载系统中文字体（Windows 使用微软雅黑，macOS 使用苹方，Linux 使用 Noto / 文泉驿）；emoji
   使用 egui 内置的 emoji 字体渲染。
@@ -118,6 +119,8 @@
 | 浅色主题 —— 邮件列表、2FA 卡片与邮件详情 | 深色主题 —— 账号详情（含 2FA 密钥） |
 | --- | --- |
 | ![浅色主题](docs/screenshot-light.png) | ![深色主题](docs/screenshot-dark.png) |
+| **2FA 管理页 —— 浅色主题** | **2FA 管理页 —— 深色主题（English）** |
+| ![2FA 浅色](docs/screenshot-2fa.png) | ![2FA 深色](docs/screenshot-2fa-dark.png) |
 
 ## 快速开始
 
@@ -255,11 +258,21 @@ another-alias@icloud.com----<64位十六进制token>
   - 原始 Base32（不区分大小写，忽略空格、`-` 和 `=` 填充），例如 `JBSWY3DPEHPK3PXP`。
   - `otpauth://totp/Issuer:account?secret=…&issuer=…&digits=6&period=30&algorithm=SHA1`
     （`hotp://` 会被拒绝并给出明确提示）。
+- **2FA 管理页（类似 Ente Auth）**：点击顶部栏的 **🔐 2FA 管理** 进入：
+  - 可添加、编辑、删除任意数量的 2FA 条目。每个条目包含 **名称 / 服务**、可选 **账号**、
+    **密钥**（Base32 或 `otpauth://` URI）以及自定义 **备注**。输入 `otpauth://` 链接时会自动解析
+    签发方、账号、算法、位数和周期，并在名称 / 账号为空时自动填充。
+  - 所有已保存条目的**验证码同时实时显示**在自适应卡片网格中：头像外圈倒计时环、进度条、剩余秒数
+    （最后 5 秒变红）、算法 / 位数 / 周期元信息、备注和一键 **复制**（仅复制纯数字）。密钥无效的条目
+    会显示具体错误提示。
+  - 支持按名称 / 账号 / 备注搜索、按名称或添加时间排序，以及 **从邮箱导入**（把邮箱账号和临时
+    验证码工具中已有的密钥导入管理器）。
+  - 条目持久化在 `store.json` 的 `totp_entries` 中，重启后仍在；旧版数据文件没有该字段也能正常加载。
 - **按账号配置**：在账号详情窗口填写 **2FA 密钥** 并保存，邮件列表会为该账号显示实时 2FA 卡片
   （验证码、剩余秒数、进度条、一键复制；最后 5 秒变红）。账号右键菜单也提供 **复制 2FA 验证码**。
-- **独立 2FA 窗口**：点击顶部栏的 **🔐 2FA**。输入任意 Base32 密钥或 `otpauth://` URI 即可查看实时
-  验证码、倒计时、算法 / 位数 / 周期 / 签发方 / 账号等信息，支持显示 / 隐藏和复制。
-  **填入当前账号的 2FA 密钥** 按钮会把选中账号的密钥填入输入框。上次输入会保存在本地设置中。
+- **临时验证码工具**：在 2FA 管理页点击 **临时验证码**，输入任意 Base32 密钥或 `otpauth://` URI
+  即可查看实时验证码、倒计时、算法 / 位数 / 周期 / 签发方 / 账号等信息，支持显示 / 隐藏和复制。
+  上次输入会保存在本地设置中。
 - 验证码每个周期自动刷新（界面每 250 ms 重绘倒计时）；复制时只复制纯数字。
 - 示例（示例密钥 `JBSWY3DPEHPK3PXP`，SHA1 / 6 位 / 30 秒）：
 
@@ -278,9 +291,9 @@ another-alias@icloud.com----<64位十六进制token>
 | 变量 | 说明 |
 | --- | --- |
 | `MAIL_ASSISTANT_DATA_DIR` | `store.json` 所在的数据目录（Windows 默认 `%APPDATA%\MailAssistant`） |
-| `MAIL_ASSISTANT_DEMO` | 演示模式：逗号分隔的标志，例如 `1`、`editor`、`icloud`、`2fa`、`dark`、`en`。演示账号只会写入空数据文件——请把 `MAIL_ASSISTANT_DATA_DIR` 指向临时目录 |
+| `MAIL_ASSISTANT_DEMO` | 演示模式：逗号分隔的标志，例如 `1`、`editor`、`icloud`、`2fa`、`totp_editor`、`dark`、`en`。`2fa` 会写入示例 2FA 条目并打开 2FA 管理页；`totp_editor` 会打开添加 / 编辑对话框。演示账号只会写入空数据文件——请把 `MAIL_ASSISTANT_DATA_DIR` 指向临时目录 |
 | `MAIL_ASSISTANT_AUTO_FETCH` | 设为 `1` 时启动后自动对选中的账号取件（演示 / 测试用） |
-| `MAIL_ASSISTANT_OPEN_2FA` | 设为 `1` 时启动后自动打开 2FA 窗口（演示 / 测试用） |
+| `MAIL_ASSISTANT_OPEN_2FA` | 设为 `1` 时启动后自动打开 2FA 管理页（演示 / 测试用） |
 | `MAIL_ASSISTANT_TOKEN_URL` | 覆盖微软令牌端点（默认 `https://login.microsoftonline.com/common/oauth2/v2.0/token`） |
 | `MAIL_ASSISTANT_GRAPH_BASE` | 覆盖 Graph 基础地址（默认 `https://graph.microsoft.com/v1.0`） |
 | `MAIL_ASSISTANT_OUTLOOK_BASE` | 覆盖 Outlook REST 基础地址（默认 `https://outlook.office.com`） |
@@ -312,7 +325,7 @@ examples/
 tests/
   mock_api.rs     基于本地 mock HTTP 服务器的端到端接口测试
 docs/
-  screenshot-light.png、screenshot-dark.png
+  screenshot-light.png、screenshot-dark.png、screenshot-2fa.png、screenshot-2fa-dark.png
 ```
 
 ## 测试
@@ -328,7 +341,7 @@ cargo clippy --all-targets
 - `tests/mock_api.rs`：基于本地 mock HTTP 服务器的端到端测试，覆盖令牌刷新、scope 回退、
   `refresh_token` 轮换、Graph / Outlook REST 取件、排序 / 数量限制、错误分类，以及 iCloud
   `/api/messages` 取件（排序、数量限制、notices、401 / 400 / 解析错误）。不需要真实账号或联网。
-- 当前状态：**76 个单元测试 + 18 个集成测试全部通过**，`cargo clippy --all-targets` 无警告。
+- 当前状态：**77 个单元测试 + 18 个集成测试全部通过**，`cargo clippy --all-targets` 无警告。
 
 ## 数据与安全
 

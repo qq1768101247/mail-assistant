@@ -372,6 +372,41 @@ pub enum SortMode {
     Email,
 }
 
+/// Main page shown in the application window.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AppView {
+    #[default]
+    Mail,
+    Totp,
+}
+
+/// A saved 2FA authenticator entry (Ente Auth style).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TotpEntry {
+    pub id: String,
+    /// Service / issuer name shown on the card.
+    pub name: String,
+    /// Optional account label, e.g. an email address.
+    pub account: String,
+    /// Base32 secret or `otpauth://totp/...` URI.
+    pub secret: String,
+    /// User note / remark.
+    pub note: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// FNV-1a based deterministic id generator for new 2FA entries.
+pub fn make_totp_entry_id(seed: u64) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in seed.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("totp-{hash:016x}")
+}
+
 /// FNV-1a based deterministic id generator for new accounts.
 pub fn make_account_id(email: &str, seed: u64) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
