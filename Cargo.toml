@@ -1,6 +1,6 @@
 [package]
 name = "mail-assistant"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "邮件取件助手 — 本地邮箱账号管理与邮件取件桌面客户端 (Rust + egui)"
 license = "MIT"
